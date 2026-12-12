@@ -1,8 +1,8 @@
 [{<<"peace">>,
   {git,"https://github.com/jessestimpson/peace.git",
-       {ref,"1216715006c09f6dbc692f59c7e7414c7b6a2528"}},
+       {ref,"dee0563e37e8fbfa7c4cae6b7c03c53dd0f76780"}},
   0},
  {<<"redwall">>,
   {git,"https://github.com/jessestimpson/redwall.git",
-       {ref,"e65ef2f5f1ed0fc20a6a44b091e8bca0ec277b09"}},
+       {ref,"ac863fa1250083ecff84b6e029490cb94be8eade"}},
   0}].

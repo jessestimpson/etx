@@ -117,24 +117,14 @@ start_link(Name, Options) when is_atom(Name), is_map(Options) ->
 %% call raises `badarg' if this node does not run the cluster.
 -spec db(name()) -> redwall:database().
 db(Name) ->
-    try ets:lookup(etx_registry, {cluster, Name}) of
-        [{_, Db}] -> Db;
-        [] -> error(badarg)
-    catch
-        error:badarg -> error(badarg)
-    end.
+    registered({cluster, Name}).
 
 %% @doc Returns the health of a cluster of this node, and its fault
 %% tolerance in Erlang nodes (`redwall_status:status/1'). The call raises
 %% `badarg' if this node does not run the cluster.
 -spec status(name()) -> redwall_status:status().
 status(Name) ->
-    try ets:lookup(etx_registry, {status, Name}) of
-        [{_, Options}] -> redwall_status:status(Options);
-        [] -> error(badarg)
-    catch
-        error:badarg -> error(badarg)
-    end.
+    redwall_status:status(registered({status, Name})).
 
 %% @doc Returns the names of the clusters that this node runs.
 -spec names() -> [name()].
@@ -142,16 +132,18 @@ names() ->
     try
         lists:sort([Name || [Name] <- ets:match(etx_registry, {{cluster, '$1'}, '_'})])
     catch
-        error:badarg -> []
+        error:badarg ->
+            []
     end.
 
 %% @doc Returns the options of a cluster with the defaults.
 -spec options(name(), options()) -> options().
 options(Name, Options) ->
     Coordinators = maps:get(coordinators, Options, [{process_name(Name, coordinator), node()}]),
+    NodeDir = lists:concat([Name, "@", node()]),
     Defaults = #{
         coordinators => Coordinators,
-        dir => filename:join(filename:basedir(user_cache, "etx"), lists:concat([Name, "@", node()])),
+        dir => filename:join(filename:basedir(user_cache, "etx"), NodeDir),
         fresh => false,
         logs => 3,
         replication => 2,
@@ -162,79 +154,111 @@ options(Name, Options) ->
     maps:merge(Defaults, Options).
 
 %% @private
-init({Name, Options0}) ->
-    Options = #{coordinators := Coordinators, dir := Dir} = options(Name, Options0),
-    Mine = [Id || Id = {_Server, Node} <- Coordinators, Node =:= node()],
-    %% The write-ahead log of peace keeps the files of a server in the
-    %% directory `Name@Node' below `dir'. Only that directory is deleted.
-    _ = [ok = delete(filename:join(Dir, lists:concat([Server, "@", Node]))) || maps:get(fresh, Options), {Server, Node} <- Mine],
+init({Name, RequestedOptions}) ->
+    Options = #{coordinators := Coordinators} = options(Name, RequestedOptions),
+    LocalCoordinators = [Id || Id = {_Server, Node} <- Coordinators, Node =:= node()],
+    ok = delete_fresh_coordinators(LocalCoordinators, Options),
+    StatusOptions = #{coordinators => Coordinators, min_workers => min_workers(Coordinators)},
+    true = ets:insert(etx_registry, {{status, Name}, StatusOptions}),
+    Children =
+        coordinator_children(LocalCoordinators, Options) ++
+            former_children(LocalCoordinators, Coordinators) ++
+            [worker_child(Name, Options)] ++
+            storage_children(Name, Options),
+    true = ets:insert(etx_registry, {{cluster, Name}, open_database(Name, Options)}),
+    {ok, {#{strategy => one_for_one, intensity => 10, period => 10}, Children}}.
+
+%% The write-ahead log of peace keeps the files of a server in the
+%% directory `Name@Node' below `dir'. Only that directory is deleted.
+delete_fresh_coordinators(LocalCoordinators, #{fresh := true, dir := Dir}) ->
+    lists:foreach(
+        fun({Server, Node}) ->
+            ok = delete_coordinator_dir(filename:join(Dir, lists:concat([Server, "@", Node])))
+        end,
+        LocalCoordinators
+    );
+delete_fresh_coordinators(_LocalCoordinators, #{fresh := false}) ->
+    ok.
+
+delete_coordinator_dir(Dir) ->
+    case file:del_dir_r(Dir) of
+        ok ->
+            ok;
+        {error, enoent} ->
+            ok
+    end.
+
+%% A cluster of several nodes starts an epoch only with the workers of 2
+%% nodes. With one worker, every LogServer of the epoch would be on one
+%% node, and the stop of that node would end the cluster.
+min_workers(Coordinators) ->
     CoordinatorNodes = lists:usort([Node || {_Server, Node} <- Coordinators]),
-    MinWorkers = min(2, length(CoordinatorNodes)),
-    %% The options of `redwall_status:status/1' for `status/1'. The
-    %% StorageServers of the cluster are the StorageServers that the
-    %% workers have reported to the ClusterController.
-    true = ets:insert(etx_registry, {{status, Name}, #{coordinators => Coordinators, min_workers => MinWorkers}}),
-    Coordinator = [
-        #{id => {coordinator, Id}, start => {redwall_coordinator, start_link, [#{id => Id, dir => Dir}]}}
-     || Id <- Mine
-    ],
-    Former = [
-        #{id => former, start => {?MODULE, start_former, [Id, Coordinators]}, restart => transient}
-     || Id <- lists:sublist(Mine, 1)
-    ],
-    Worker = #{
-        id => worker,
-        start =>
-            {redwall_worker, start_link, [
-                #{
-                    name => process_name(Name, worker),
-                    coordinators => Coordinators,
-                    %% A cluster of several nodes starts an epoch only
-                    %% with the workers of 2 nodes. With one worker,
-                    %% every LogServer of the epoch would be on one
-                    %% node, and the stop of that node would end the
-                    %% cluster.
-                    candidate => (maps:with([logs, replication], Options))#{
-                        min_workers => MinWorkers,
-                        %% An option of the process of an epoch, for its
-                        %% recovery.
-                        proxy => maps:with([reset_after_log_loss], Options)
-                    }
-                }
-            ]}
+    min(2, length(CoordinatorNodes)).
+
+coordinator_children(LocalCoordinators, #{dir := Dir}) ->
+    [
+        #{
+            id => {coordinator, Id},
+            start => {redwall_coordinator, start_link, [#{id => Id, dir => Dir}]}
+        }
+     || Id <- LocalCoordinators
+    ].
+
+former_children([], _Coordinators) ->
+    [];
+former_children([Id | _Rest], Coordinators) ->
+    [#{id => former, start => {?MODULE, start_former, [Id, Coordinators]}, restart => transient}].
+
+%% The option `proxy' of the candidate has an option of the process of an
+%% epoch, for its recovery.
+worker_child(Name, Options = #{coordinators := Coordinators}) ->
+    Candidate = (maps:with([logs, replication], Options))#{
+        min_workers => min_workers(Coordinators),
+        proxy => maps:with([reset_after_log_loss], Options)
     },
-    %% The StorageServer registers with the worker of the node, so the
-    %% ClusterController has it in the list of the StorageServers of the
-    %% cluster. A StorageServer that starts without data copies the data
-    %% from another StorageServer of that list, if one of them has data.
-    %% `committed_at_epoch_end => false' plants a defect of the
-    %% StorageServer for the simulation.
-    StorageOptions0 = maps:merge(
+    WorkerOptions = #{
+        name => process_name(Name, worker),
+        coordinators => Coordinators,
+        candidate => Candidate
+    },
+    #{id => worker, start => {redwall_worker, start_link, [WorkerOptions]}}.
+
+storage_children(Name, Options) ->
+    StorageOptions = storage_options(Name, Options),
+    case maps:get(storage, Options) of
+        true ->
+            [#{id => storage, start => {?MODULE, start_storage, [Name, StorageOptions]}}];
+        false ->
+            []
+    end.
+
+%% The StorageServer registers with the worker of the node, so the
+%% ClusterController has it in the list of the StorageServers of the
+%% cluster. A StorageServer that starts without data copies the data
+%% from another StorageServer of that list, if one of them has data.
+%% `committed_at_epoch_end => false' plants a defect of the
+%% StorageServer for the simulation.
+storage_options(Name, Options = #{coordinators := Coordinators}) ->
+    StorageOptions = maps:merge(
         #{coordinators => Coordinators, worker => process_name(Name, worker)},
         maps:with([committed_at_epoch_end], Options)
     ),
-    StorageOptions =
-        case maps:get(storage_copy, Options) of
-            true -> StorageOptions0;
-            false -> StorageOptions0#{peers => []}
-        end,
-    Storage = [#{id => storage, start => {?MODULE, start_storage, [Name, StorageOptions]}} || maps:get(storage, Options)],
-    true = ets:insert(
-        etx_registry,
-        {{cluster, Name},
-            redwall:open(#{
-                proxy => fun() -> ?MODULE:proxy(Name) end,
-                storage => fun() -> ?MODULE:storages(Name) end,
-                %% A transaction whose commit has no answer is not applied
-                %% a second time.
-                automatic_idempotency => maps:get(automatic_idempotency, Options),
-                %% The keys of etx are lists. See "Keys in redwall" in
-                %% `etx'.
-                keys => list,
-                profile => ets
-            })}
-    ),
-    {ok, {#{strategy => one_for_one, intensity => 10, period => 10}, Coordinator ++ Former ++ [Worker] ++ Storage}}.
+    case maps:get(storage_copy, Options) of
+        true ->
+            StorageOptions;
+        false ->
+            StorageOptions#{peers => []}
+    end.
+
+%% The keys of etx are lists. See "Keys in redwall" in `etx'.
+open_database(Name, Options) ->
+    redwall:open(#{
+        proxy => fun() -> ?MODULE:proxy(Name) end,
+        storage => fun() -> ?MODULE:storages(Name) end,
+        automatic_idempotency => maps:get(automatic_idempotency, Options),
+        keys => list,
+        profile => ets
+    }).
 
 %% @private
 %% Starts the process that forms the peace cluster.
@@ -248,15 +272,15 @@ start_former(Id, Coordinators) ->
 %% runs this function. Each call stores the same configuration.
 form(Id, Coordinators) ->
     ok = proc_lib:init_ack({ok, self()}),
-    form_loop(Id, Coordinators).
+    form_until_formed(Id, Coordinators).
 
-form_loop(Id, Coordinators) ->
+form_until_formed(Id, Coordinators) ->
     case redwall_coordinator:form(Coordinators, 1000) of
         ok ->
             ok = peace:trigger_election(Id);
         {error, _Reason} ->
             ok = timer:sleep(?FORM_RETRY_MS),
-            form_loop(Id, Coordinators)
+            form_until_formed(Id, Coordinators)
     end.
 
 %% @private
@@ -275,8 +299,10 @@ start_storage(Name, Options) ->
 %% ClusterController that the worker of this node has.
 proxy(Name) ->
     case redwall_worker:db_info(process_name(Name, worker)) of
-        #{proxies := [Process | _]} -> Process;
-        _ -> undefined
+        #{proxies := [Process | _Rest]} ->
+            Process;
+        _ ->
+            undefined
     end.
 
 %% @private
@@ -286,8 +312,10 @@ proxy(Name) ->
 %% and reads from them by message.
 storage(Name) ->
     case ets:lookup(etx_registry, {storage, Name}) of
-        [{_, Pid}] -> Pid;
-        [] -> redwall_worker:storages(process_name(Name, worker))
+        [{_Key, Pid}] ->
+            Pid;
+        [] ->
+            redwall_worker:storages(process_name(Name, worker))
     end.
 
 %% @private
@@ -297,23 +325,40 @@ storage(Name) ->
 %% not applied the read version, for example after its start, the read
 %% goes to the StorageServers by message.
 storages(Name) ->
-    Others =
-        case redwall_worker:storages(process_name(Name, worker)) of
-            undefined -> [];
-            List -> List
-        end,
+    Reported = reported_storages(Name),
     case ets:lookup(etx_registry, {storage, Name}) of
-        [{_, Pid}] -> [Pid | Others -- [Pid]];
-        [] when Others =:= [] -> undefined;
-        [] -> Others
+        [{_Key, Pid}] ->
+            [Pid | Reported -- [Pid]];
+        [] ->
+            storages_of_other_nodes(Reported)
+    end.
+
+reported_storages(Name) ->
+    case redwall_worker:storages(process_name(Name, worker)) of
+        undefined ->
+            [];
+        Storages ->
+            Storages
+    end.
+
+storages_of_other_nodes([]) ->
+    undefined;
+storages_of_other_nodes(Storages) ->
+    Storages.
+
+%% Returns the value that `init/1' or `start_storage/2' stored in the
+%% registry. The call raises `badarg' if the registry does not have the
+%% key, or if the etx application does not run.
+registered(Key) ->
+    try ets:lookup(etx_registry, Key) of
+        [{_Key, Value}] ->
+            Value;
+        [] ->
+            error(badarg)
+    catch
+        error:badarg ->
+            error(badarg)
     end.
 
 process_name(Name, Role) ->
     list_to_atom(lists:concat([etx_, Name, "_", Role])).
-
-%% Deletes the directory of a coordinator with its files.
-delete(Dir) ->
-    case file:del_dir_r(Dir) of
-        ok -> ok;
-        {error, enoent} -> ok
-    end.

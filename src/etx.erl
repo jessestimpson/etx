@@ -122,11 +122,17 @@
 
 -opaque continuation() :: {etx_continuation, table(), ets:match_spec(), pos_integer(), term()}.
 
--type option() :: {cluster, etx_cluster:name()} | {keypos, pos_integer()} | set | ordered_set | term().
+-type option() ::
+    {cluster, etx_cluster:name()} | {keypos, pos_integer()} | set | ordered_set | term().
 
-%% ---------------------------------------------------------------------------
-%% Tables
-%% ---------------------------------------------------------------------------
+%% The objects that a select reads: every object, or the objects after a
+%% key.
+-type select_start() :: none | {after_key, term()}.
+
+%% An update of `update_counter/3': an increment of the element after the
+%% key, `{Pos, Incr}', `{Pos, Incr, Threshold, SetValue}', or a list of
+%% tuples.
+-type counter_update() :: integer() | tuple() | [tuple()].
 
 %% @equiv open(Name, [])
 -spec open(term()) -> table().
@@ -137,35 +143,75 @@ open(Name) ->
 %% cluster does not have it. See "Tables" in the module documentation.
 -spec open(term(), [option()]) -> table().
 open(Name, Options) when is_list(Options) ->
-    _ = [error(badarg) || Type <- [bag, duplicate_bag], lists:member(Type, Options)],
+    ok = check_table_type(Options),
     Cluster = proplists:get_value(cluster, Options, default_cluster()),
-    Wanted = proplists:get_value(keypos, Options, undefined),
-    _ = Wanted =:= undefined orelse (is_integer(Wanted) andalso Wanted > 0) orelse error(badarg),
+    RequestedKeyPos = requested_keypos(Options),
     KeyPos = redwall:transactional(etx_cluster:db(Cluster), fun(Tx) ->
-        case redwall:wait(redwall:get(Tx, [etx_table, Name])) of
-            not_found ->
-                New =
-                    case Wanted of
-                        undefined -> 1;
-                        _ -> Wanted
-                    end,
-                ok = redwall:set(Tx, [etx_table, Name], #{keypos => New}),
-                New;
-            #{keypos := Stored} when Wanted =:= undefined; Wanted =:= Stored ->
-                Stored;
-            #{keypos := _Other} ->
-                error(badarg)
-        end
+        open_table(Tx, Name, RequestedKeyPos)
     end),
     #etx{cluster = Cluster, name = Name, keypos = KeyPos}.
 
+check_table_type(Options) ->
+    case lists:member(bag, Options) orelse lists:member(duplicate_bag, Options) of
+        true ->
+            error(badarg);
+        false ->
+            ok
+    end.
+
+%% The cluster `default', or the only cluster of this node.
+default_cluster() ->
+    Names = etx_cluster:names(),
+    case lists:member(default, Names) of
+        true ->
+            default;
+        false ->
+            only_cluster(Names)
+    end.
+
+only_cluster([Name]) ->
+    Name;
+only_cluster(_Names) ->
+    error(badarg).
+
+requested_keypos(Options) ->
+    case proplists:get_value(keypos, Options, undefined) of
+        undefined ->
+            undefined;
+        KeyPos when is_integer(KeyPos), KeyPos > 0 ->
+            KeyPos;
+        _NoKeyPos ->
+            error(badarg)
+    end.
+
+open_table(Tx, Name, RequestedKeyPos) ->
+    case redwall:wait(redwall:get(Tx, table_key(Name))) of
+        not_found ->
+            KeyPos = keypos_of_new_table(RequestedKeyPos),
+            ok = redwall:set(Tx, table_key(Name), #{keypos => KeyPos}),
+            KeyPos;
+        #{keypos := StoredKeyPos} ->
+            keypos_of_stored_table(StoredKeyPos, RequestedKeyPos)
+    end.
+
+keypos_of_new_table(undefined) ->
+    1;
+keypos_of_new_table(RequestedKeyPos) ->
+    RequestedKeyPos.
+
+keypos_of_stored_table(StoredKeyPos, undefined) ->
+    StoredKeyPos;
+keypos_of_stored_table(StoredKeyPos, RequestedKeyPos) when RequestedKeyPos =:= StoredKeyPos ->
+    StoredKeyPos;
+keypos_of_stored_table(_StoredKeyPos, _RequestedKeyPos) ->
+    error(badarg).
+
 %% @doc Deletes the table with its objects.
 -spec delete(table()) -> true.
-delete(T = #etx{name = Name}) ->
-    run(T, fun(Tx) ->
-        {Begin, End} = bounds(T),
-        ok = redwall:clear_range(Tx, Begin, End),
-        ok = redwall:clear(Tx, [etx_table, Name]),
+delete(Table = #etx{name = Name}) ->
+    in_transaction(Table, fun(Tx) ->
+        true = clear_objects(Tx, Table),
+        ok = redwall:clear(Tx, table_key(Name)),
         true
     end).
 
@@ -202,163 +248,183 @@ status(Cluster) ->
     etx_cluster:status(Cluster).
 
 -spec info(table()) -> [{atom(), term()}].
-info(T) ->
-    [{Item, info(T, Item)} || Item <- [name, cluster, type, keypos, size]].
+info(Table) ->
+    [{Item, info(Table, Item)} || Item <- [name, cluster, type, keypos, size]].
 
 -spec info(table(), name | cluster | type | keypos | size) -> term().
-info(#etx{name = Name}, name) -> Name;
-info(#etx{cluster = Cluster}, cluster) -> Cluster;
-info(#etx{}, type) -> ordered_set;
-info(#etx{keypos = KeyPos}, keypos) -> KeyPos;
-info(T = #etx{}, size) -> select_count(T, [{'_', [], [true]}]);
-info(#etx{}, _Item) -> error(badarg).
+info(#etx{name = Name}, name) ->
+    Name;
+info(#etx{cluster = Cluster}, cluster) ->
+    Cluster;
+info(#etx{}, type) ->
+    ordered_set;
+info(#etx{keypos = KeyPos}, keypos) ->
+    KeyPos;
+info(Table = #etx{}, size) ->
+    select_count(Table, [{'_', [], [true]}]);
+info(#etx{}, _Item) ->
+    error(badarg).
 
 %% @doc Runs `Fun' in one transaction. `Fun' receives a handle that is
 %% bound to the transaction, or a list of such handles for a list of
 %% handles. The result is the result of `Fun'. See "Transactions" in the
 %% module documentation.
 -spec transaction(table() | [table()], fun((table() | [table()]) -> Result)) -> Result.
-transaction(T = #etx{}, Fun) when is_function(Fun, 1) ->
-    run(T, fun(Tx) -> Fun(T#etx{tx = Tx}) end);
-transaction(Tables = [First = #etx{cluster = Cluster} | _], Fun) when is_function(Fun, 1) ->
-    _ = [error(badarg) || Table <- Tables, not is_record(Table, etx) orelse Table#etx.cluster =/= Cluster],
-    run(First, fun(Tx) -> Fun([Table#etx{tx = Tx} || Table <- Tables]) end).
+transaction(Table = #etx{}, Fun) when is_function(Fun, 1) ->
+    in_transaction(Table, fun(Tx) -> Fun(Table#etx{tx = Tx}) end);
+transaction(Tables = [First = #etx{cluster = Cluster} | _Rest], Fun) when is_function(Fun, 1) ->
+    ok = check_tables_of_cluster(Tables, Cluster),
+    in_transaction(First, fun(Tx) -> Fun([Table#etx{tx = Tx} || Table <- Tables]) end).
 
-%% ---------------------------------------------------------------------------
-%% Objects
-%% ---------------------------------------------------------------------------
+check_tables_of_cluster([], _Cluster) ->
+    ok;
+check_tables_of_cluster([#etx{cluster = TableCluster} | Rest], Cluster) when
+    TableCluster =:= Cluster
+->
+    check_tables_of_cluster(Rest, Cluster);
+check_tables_of_cluster([_NoTable | _Rest], _Cluster) ->
+    error(badarg).
 
 -spec insert(table(), tuple() | [tuple()]) -> true.
-insert(T, Object) when is_tuple(Object) ->
-    insert(T, [Object]);
-insert(T, Objects) when is_list(Objects) ->
-    Rows = [{key(T, key_of(T, Object)), Object} || Object <- Objects],
-    run(T, fun(Tx) ->
-        lists:foreach(fun({Key, Object}) -> ok = redwall:set(Tx, Key, Object) end, Rows),
-        true
-    end);
-insert(_T, _NoObject) ->
+insert(Table, Object) when is_tuple(Object) ->
+    insert(Table, [Object]);
+insert(Table, Objects) when is_list(Objects) ->
+    Rows = rows_of_objects(Table, Objects),
+    in_transaction(Table, fun(Tx) -> set_rows(Tx, Rows) end);
+insert(_Table, _NoObject) ->
     error(badarg).
 
 %% @doc Inserts the objects if the table has none of their keys.
 -spec insert_new(table(), tuple() | [tuple()]) -> boolean().
-insert_new(T, Object) when is_tuple(Object) ->
-    insert_new(T, [Object]);
-insert_new(T, Objects) when is_list(Objects) ->
-    Rows = [{key(T, key_of(T, Object)), Object} || Object <- Objects],
-    run(T, fun(Tx) ->
-        case lists:all(fun({Key, _Object}) -> get(Tx, Key) =:= not_found end, Rows) of
-            true ->
-                lists:foreach(fun({Key, Object}) -> ok = redwall:set(Tx, Key, Object) end, Rows),
-                true;
-            false ->
-                false
-        end
-    end);
-insert_new(_T, _NoObject) ->
+insert_new(Table, Object) when is_tuple(Object) ->
+    insert_new(Table, [Object]);
+insert_new(Table, Objects) when is_list(Objects) ->
+    Rows = rows_of_objects(Table, Objects),
+    in_transaction(Table, fun(Tx) -> set_new_rows(Tx, Rows) end);
+insert_new(_Table, _NoObject) ->
     error(badarg).
 
+set_new_rows(Tx, Rows) ->
+    case has_no_row(Tx, Rows) of
+        true ->
+            set_rows(Tx, Rows);
+        false ->
+            false
+    end.
+
+has_no_row(_Tx, []) ->
+    true;
+has_no_row(Tx, [{RowKey, _Object} | Rest]) ->
+    read_row(Tx, RowKey) =:= [] andalso has_no_row(Tx, Rest).
+
 -spec lookup(table(), term()) -> [tuple()].
-lookup(T, Key) ->
-    run(T, fun(Tx) -> objects(get(Tx, key(T, Key))) end).
+lookup(Table, Key) ->
+    in_transaction(Table, fun(Tx) -> read_row(Tx, row_key(Table, Key)) end).
 
 -spec lookup_element(table(), term(), pos_integer()) -> term().
-lookup_element(T, Key, Pos) ->
-    case lookup(T, Key) of
-        [Object] when is_integer(Pos), Pos > 0, Pos =< tuple_size(Object) -> element(Pos, Object);
-        _ -> error(badarg)
+lookup_element(Table, Key, Pos) ->
+    case lookup(Table, Key) of
+        [Object] when is_integer(Pos), Pos > 0, Pos =< tuple_size(Object) ->
+            element(Pos, Object);
+        _ ->
+            error(badarg)
     end.
 
 -spec lookup_element(table(), term(), pos_integer(), term()) -> term().
-lookup_element(T, Key, Pos, Default) ->
-    case lookup(T, Key) of
-        [Object] when is_integer(Pos), Pos > 0, Pos =< tuple_size(Object) -> element(Pos, Object);
-        [_Object] -> error(badarg);
-        [] -> Default
+lookup_element(Table, Key, Pos, Default) ->
+    case lookup(Table, Key) of
+        [Object] when is_integer(Pos), Pos > 0, Pos =< tuple_size(Object) ->
+            element(Pos, Object);
+        [_Object] ->
+            error(badarg);
+        [] ->
+            Default
     end.
 
 -spec member(table(), term()) -> boolean().
-member(T, Key) ->
-    lookup(T, Key) =/= [].
+member(Table, Key) ->
+    lookup(Table, Key) =/= [].
 
 %% @doc Returns the object of the key, and deletes it.
 -spec take(table(), term()) -> [tuple()].
-take(T, Key) ->
-    run(T, fun(Tx) ->
-        Found = objects(get(Tx, key(T, Key))),
-        _ = [ok = redwall:clear(Tx, key(T, Key)) || _ <- Found],
-        Found
-    end).
+take(Table, Key) ->
+    in_transaction(Table, fun(Tx) -> take_row(Tx, row_key(Table, Key)) end).
+
+take_row(Tx, RowKey) ->
+    case read_row(Tx, RowKey) of
+        [] ->
+            [];
+        [Object] ->
+            ok = redwall:clear(Tx, RowKey),
+            [Object]
+    end.
 
 -spec delete(table(), term()) -> true.
-delete(T, Key) ->
-    run(T, fun(Tx) ->
-        ok = redwall:clear(Tx, key(T, Key)),
+delete(Table, Key) ->
+    in_transaction(Table, fun(Tx) ->
+        ok = redwall:clear(Tx, row_key(Table, Key)),
         true
     end).
 
 -spec delete_object(table(), tuple()) -> true.
-delete_object(T, Object) when is_tuple(Object) ->
-    Key = key(T, key_of(T, Object)),
-    run(T, fun(Tx) ->
-        _ = get(Tx, Key) =:= Object andalso redwall:clear(Tx, Key),
+delete_object(Table, Object) when is_tuple(Object) ->
+    RowKey = row_key(Table, object_key(Table, Object)),
+    in_transaction(Table, fun(Tx) ->
+        _ = read_row(Tx, RowKey) =:= [Object] andalso redwall:clear(Tx, RowKey),
         true
     end);
-delete_object(_T, _NoObject) ->
+delete_object(_Table, _NoObject) ->
     error(badarg).
 
 -spec delete_all_objects(table()) -> true.
-delete_all_objects(T) ->
-    run(T, fun(Tx) ->
-        {Begin, End} = bounds(T),
-        ok = redwall:clear_range(Tx, Begin, End),
-        true
-    end).
-
-%% ---------------------------------------------------------------------------
-%% The order of the keys
-%% ---------------------------------------------------------------------------
+delete_all_objects(Table) ->
+    in_transaction(Table, fun(Tx) -> clear_objects(Tx, Table) end).
 
 -spec first(table()) -> term() | '$end_of_table'.
-first(T) ->
-    {Begin, End} = bounds(T),
-    run(T, fun(Tx) -> end_of_table(redwall:select(Tx, Begin, End, keys([]), [{limit, 1}])) end).
+first(Table) ->
+    {Begin, End} = row_key_range(Table),
+    in_transaction(Table, fun(Tx) ->
+        first_key(redwall:select(Tx, Begin, End, key_match_spec([]), [{limit, 1}]))
+    end).
 
 -spec next(table(), term()) -> term() | '$end_of_table'.
-next(T, Key) ->
-    {_Begin, End} = bounds(T),
-    Spec = keys([{'>', '$1', {const, Key}}]),
-    run(T, fun(Tx) -> end_of_table(redwall:select(Tx, key(T, Key), End, Spec, [{limit, 1}])) end).
+next(Table, Key) ->
+    {_Begin, End} = row_key_range(Table),
+    Spec = key_match_spec([{'>', '$1', {const, Key}}]),
+    in_transaction(Table, fun(Tx) ->
+        first_key(redwall:select(Tx, row_key(Table, Key), End, Spec, [{limit, 1}]))
+    end).
 
 %% @doc Returns the last key. The function reads one key in the reverse
 %% order (`redwall:get_range/4' with `reverse' and a limit of 1).
 -spec last(table()) -> term() | '$end_of_table'.
-last(T) ->
-    {Begin, End} = bounds(T),
-    run(T, fun(Tx) -> last_key(redwall:get_range(Tx, Begin, End, [{reverse, true}, {limit, 1}])) end).
+last(Table) ->
+    {Begin, End} = row_key_range(Table),
+    in_transaction(Table, fun(Tx) ->
+        last_key(redwall:get_range(Tx, Begin, End, [{reverse, true}, {limit, 1}]))
+    end).
 
 %% @doc Returns the key before `Key'. The function reads one key in the
 %% reverse order.
 -spec prev(table(), term()) -> term() | '$end_of_table'.
-prev(T, Key) ->
-    {Begin, _End} = bounds(T),
-    run(T, fun(Tx) -> last_key(redwall:get_range(Tx, Begin, key(T, Key), [{reverse, true}, {limit, 1}])) end).
+prev(Table, Key) ->
+    {Begin, _End} = row_key_range(Table),
+    in_transaction(Table, fun(Tx) ->
+        last_key(redwall:get_range(Tx, Begin, row_key(Table, Key), [{reverse, true}, {limit, 1}]))
+    end).
 
-%% The key of the object of the one row of a read in the reverse order.
-last_key([{[etx, _Name, Key], _Object}]) -> Key;
-last_key([]) -> '$end_of_table'.
+last_key([{[etx, _Name, Key], _Object}]) ->
+    Key;
+last_key([]) ->
+    '$end_of_table'.
 
-end_of_table([Key | _]) -> Key;
-end_of_table([]) -> '$end_of_table'.
+first_key([Key | _Rest]) ->
+    Key;
+first_key([]) ->
+    '$end_of_table'.
 
-%% A match spec for the rows of redwall that returns the key of each
-%% object.
-keys(Guards) ->
+key_match_spec(Guards) ->
     [{{['_', '_', '$1'], '_'}, Guards, ['$1']}].
-
-%% ---------------------------------------------------------------------------
-%% Match specs
-%% ---------------------------------------------------------------------------
 
 %% @doc Returns the results of a match spec on the objects of the table,
 %% in the order of the keys. The StorageServer of redwall evaluates the
@@ -366,299 +432,384 @@ keys(Guards) ->
 %% StorageServer. A match spec whose patterns all have a key without a
 %% variable reads only those keys.
 -spec select(table(), ets:match_spec()) -> [term()].
-select(T, Spec) ->
-    [Result || {_Key, Result} <- select_rows(T, Spec, infinity, none)].
+select(Table, Spec) ->
+    [Result || {_Key, Result} <- select_rows(Table, Spec, infinity, none)].
 
 %% @doc Returns the first `Limit' results and a continuation, or
 %% `` '$end_of_table' ''.
--spec select(table(), ets:match_spec(), pos_integer()) -> {[term()], continuation()} | '$end_of_table'.
-select(T, Spec, Limit) when is_integer(Limit), Limit > 0 ->
-    chunk(T, Spec, Limit, none).
+-spec select(table(), ets:match_spec(), pos_integer()) ->
+    {[term()], continuation()} | '$end_of_table'.
+select(Table, Spec, Limit) when is_integer(Limit), Limit > 0 ->
+    select_chunk(Table, Spec, Limit, none).
 
 %% @doc Returns the next results of a `select/3'.
 -spec select(continuation() | '$end_of_table') -> {[term()], continuation()} | '$end_of_table'.
 select('$end_of_table') ->
     '$end_of_table';
-select({etx_continuation, T, Spec, Limit, After}) ->
-    chunk(T, Spec, Limit, {after_key, After}).
+select({etx_continuation, Table, Spec, Limit, LastKey}) ->
+    select_chunk(Table, Spec, Limit, {after_key, LastKey}).
 
-chunk(T, Spec, Limit, From) ->
-    case select_rows(T, Spec, Limit, From) of
+select_chunk(Table, Spec, Limit, Start) ->
+    case select_rows(Table, Spec, Limit, Start) of
         [] ->
             '$end_of_table';
         Rows ->
-            {Last, _Result} = lists:last(Rows),
-            {[Result || {_Key, Result} <- Rows], {etx_continuation, T, Spec, Limit, Last}}
+            {LastKey, _Result} = lists:last(Rows),
+            Results = [Result || {_Key, Result} <- Rows],
+            {Results, {etx_continuation, Table, Spec, Limit, LastKey}}
     end.
 
 %% @doc Returns the number of objects for which the match spec returns
 %% `true'.
 -spec select_count(table(), ets:match_spec()) -> non_neg_integer().
-select_count(T, Spec) ->
-    length([true || {_Key, true} <- select_rows(T, Spec, infinity, none)]).
+select_count(Table, Spec) ->
+    count_true_results(select_rows(Table, Spec, infinity, none), 0).
+
+count_true_results([], Count) ->
+    Count;
+count_true_results([{_Key, true} | Rest], Count) ->
+    count_true_results(Rest, Count + 1);
+count_true_results([_Row | Rest], Count) ->
+    count_true_results(Rest, Count).
 
 %% @doc Deletes the objects for which the match spec returns `true', and
 %% returns their number.
 -spec select_delete(table(), ets:match_spec()) -> non_neg_integer().
-select_delete(T, Spec) ->
-    run(T, fun(Tx) ->
-        Keys = [Key || {Key, true} <- select_rows(T#etx{tx = Tx}, Spec, infinity, none)],
-        lists:foreach(fun(Key) -> ok = redwall:clear(Tx, key(T, Key)) end, Keys),
-        length(Keys)
-    end).
+select_delete(Table, Spec) ->
+    in_transaction(Table, fun(Tx) -> delete_selected(Tx, Table, Spec) end).
+
+delete_selected(Tx, Table, Spec) ->
+    Keys = [Key || {Key, true} <- select_rows(Table#etx{tx = Tx}, Spec, infinity, none)],
+    lists:foreach(fun(Key) -> ok = redwall:clear(Tx, row_key(Table, Key)) end, Keys),
+    length(Keys).
 
 -spec match(table(), ets:match_pattern()) -> [[term()]].
-match(T, Pattern) ->
-    select(T, [{Pattern, [], ['$$']}]).
+match(Table, Pattern) ->
+    select(Table, [{Pattern, [], ['$$']}]).
 
 -spec match_object(table(), ets:match_pattern()) -> [tuple()].
-match_object(T, Pattern) ->
-    select(T, [{Pattern, [], ['$_']}]).
+match_object(Table, Pattern) ->
+    select(Table, [{Pattern, [], ['$_']}]).
 
 -spec match_delete(table(), ets:match_pattern()) -> true.
-match_delete(T, Pattern) ->
-    _ = select_delete(T, [{Pattern, [], [true]}]),
+match_delete(Table, Pattern) ->
+    _ = select_delete(Table, [{Pattern, [], [true]}]),
     true.
 
 -spec tab2list(table()) -> [tuple()].
-tab2list(T) ->
-    {Begin, End} = bounds(T),
-    run(T, fun(Tx) -> [Object || {_Key, Object} <- redwall:get_range(Tx, Begin, End)] end).
+tab2list(Table) ->
+    {Begin, End} = row_key_range(Table),
+    in_transaction(Table, fun(Tx) ->
+        [Object || {_RowKey, Object} <- redwall:get_range(Tx, Begin, End)]
+    end).
 
 %% @doc Calls `Fun' for each object in the order of the keys. The function
 %% reads the objects in one transaction, and calls `Fun' after it.
 -spec foldl(fun((tuple(), Acc) -> Acc), Acc, table()) -> Acc.
-foldl(Fun, Acc, T) ->
-    lists:foldl(Fun, Acc, tab2list(T)).
+foldl(Fun, Acc, Table) ->
+    lists:foldl(Fun, Acc, tab2list(Table)).
 
 -spec foldr(fun((tuple(), Acc) -> Acc), Acc, table()) -> Acc.
-foldr(Fun, Acc, T) ->
-    lists:foldr(Fun, Acc, tab2list(T)).
-
-%% The results of a match spec as `{Key, Result}', in the order of the
-%% keys. `From' is `none', or `{after_key, Key}' for the objects after a
-%% key.
-select_rows(T, Spec, Limit, From) ->
-    Options =
-        case Limit of
-            infinity -> [];
-            _ -> [{limit, Limit}]
-        end,
-    case bound_keys(T, Spec) of
-        {ok, Keys} ->
-            %% Every pattern has its key. The objects of these keys are
-            %% read, and the match spec runs in this process.
-            Compiled = ets:match_spec_compile(with_key(T, Spec)),
-            Wanted = [Key || Key <- lists:usort(Keys), From =:= none orelse Key > element(2, From)],
-            Rows = run(T, fun(Tx) -> [{key(T, Key), Object} || Key <- Wanted, Object <- objects(get(Tx, key(T, Key)))] end),
-            Results = ets:match_spec_run(Rows, Compiled),
-            case Limit of
-                infinity -> Results;
-                _ -> lists:sublist(Results, Limit)
-            end;
-        scan ->
-            {Begin0, End} = bounds(T),
-            {Begin, Rewritten} =
-                case From of
-                    none -> {Begin0, with_key(T, Spec)};
-                    {after_key, Key} -> {key(T, Key), after_key(Key, with_key(T, Spec))}
-                end,
-            run(T, fun(Tx) -> redwall:select(Tx, Begin, End, Rewritten, Options) end)
-    end.
-
-%% The keys of the patterns, if the key of every pattern has no variable.
-bound_keys(#etx{keypos = KeyPos}, Spec) when is_list(Spec), Spec =/= [] ->
-    Keys = [
-        element(KeyPos, Head)
-     || {Head, _Guards, _Body} <- Spec, is_tuple(Head), tuple_size(Head) >= KeyPos, ground(element(KeyPos, Head))
-    ],
-    case length(Keys) =:= length(Spec) of
-        true -> {ok, Keys};
-        false -> scan
-    end;
-bound_keys(_T, _Spec) ->
-    scan.
-
-%% The term of a pattern has no variable and no `_'.
-ground('_') -> false;
-ground(Atom) when is_atom(Atom) -> not is_variable(Atom);
-ground(Tuple) when is_tuple(Tuple) -> ground(tuple_to_list(Tuple));
-ground([Head | Tail]) -> ground(Head) andalso ground(Tail);
-ground(Map) when is_map(Map) -> ground(maps:to_list(Map));
-ground(_Other) -> true.
-
-is_variable(Atom) ->
-    case atom_to_list(Atom) of
-        [$$ | Digits = [_ | _]] -> lists:all(fun(C) -> C >= $0 andalso C =< $9 end, Digits);
-        _ -> false
-    end.
-
-%% The match spec of the caller is for objects. A row of redwall is
-%% `{[etx, Name, Key], Object}'. This function returns a match spec for
-%% rows whose result is `{Key, Result}':
-%%
-%% <ul>
-%% <li>The head `Head' becomes `{'_', Head}'.</li>
-%% <li>`` '$_' '' in a guard or in the body becomes the second element of
-%%   the row, which is the object.</li>
-%% <li>The last expression of the body becomes a tuple of the key and of
-%%   the expression.</li>
-%% </ul>
-with_key(_T, Spec) when is_list(Spec) ->
-    [
-        {
-            {'_', Head},
-            [object(Guard) || Guard <- guards(Guards)],
-            [object(Expression) || Expression <- lists:droplast(Body)] ++
-                [{{?ROW_KEY, object(lists:last(Body))}}]
-        }
-     || {Head, Guards, Body = [_ | _]} <- clauses(Spec)
-    ];
-with_key(_T, _NoList) ->
-    error(badarg).
-
-clauses(Spec) ->
-    case lists:all(fun(Clause) -> is_tuple(Clause) andalso tuple_size(Clause) =:= 3 andalso is_list(element(3, Clause)) andalso element(3, Clause) =/= [] end, Spec) of
-        true -> Spec;
-        false -> error(badarg)
-    end.
-
-guards(Guards) when is_list(Guards) -> Guards;
-guards(_NoList) -> error(badarg).
-
-%% Replaces `` '$_' '' with the object of the row. A constant is not
-%% changed.
-object('$_') -> {element, 2, '$_'};
-object({const, Term}) -> {const, Term};
-object(Tuple) when is_tuple(Tuple) -> list_to_tuple([object(Element) || Element <- tuple_to_list(Tuple)]);
-object([Head | Tail]) -> [object(Head) | object(Tail)];
-object(Map) when is_map(Map) -> maps:map(fun(_Key, Value) -> object(Value) end, Map);
-object(Other) -> Other.
-
-%% Adds a guard for the rows after the key `Key'.
-after_key(Key, Spec) ->
-    [{Head, [{'>', ?ROW_KEY, {const, Key}} | Guards], Body} || {Head, Guards, Body} <- Spec].
-
-%% ---------------------------------------------------------------------------
-%% Updates
-%% ---------------------------------------------------------------------------
+foldr(Fun, Acc, Table) ->
+    lists:foldr(Fun, Acc, tab2list(Table)).
 
 %% @doc Adds to an element of the object of the key, and returns the new
 %% value. The function raises `badarg' if the table does not have the
 %% key.
--spec update_counter(table(), term(), integer() | tuple() | [tuple()]) -> integer() | [integer()].
-update_counter(T, Key, Update) ->
-    counter(T, Key, Update, none).
+-spec update_counter(table(), term(), counter_update()) -> integer() | [integer()].
+update_counter(Table, Key, Update) ->
+    update_counter_with_default(Table, Key, Update, none).
 
 %% @doc `update_counter/3' with the object `Default' for a key that the
 %% table does not have.
--spec update_counter(table(), term(), integer() | tuple() | [tuple()], tuple()) -> integer() | [integer()].
-update_counter(T, Key, Update, Default) when is_tuple(Default) ->
-    counter(T, Key, Update, {default, Default}).
+-spec update_counter(table(), term(), counter_update(), tuple()) -> integer() | [integer()].
+update_counter(Table, Key, Update, Default) when is_tuple(Default) ->
+    update_counter_with_default(Table, Key, Update, {default, Default}).
 
-counter(T = #etx{keypos = KeyPos}, Key, Update, Default) ->
-    Ops =
-        case Update of
-            Incr when is_integer(Incr) -> [{KeyPos + 1, Incr}];
-            Op when is_tuple(Op) -> [Op];
-            List when is_list(List) -> List
-        end,
-    DKey = key(T, Key),
-    run(T, fun(Tx) ->
-        Object0 =
-            case {get(Tx, DKey), Default} of
-                {not_found, {default, New}} -> setelement(KeyPos, New, Key);
-                {not_found, none} -> error(badarg);
-                {Found, _} -> Found
-            end,
-        {Object, Results} = lists:foldl(
-            fun(Op, {Acc, Values}) ->
-                {Pos, Value} = count(Op, Acc, KeyPos),
-                {setelement(Pos, Acc, Value), [Value | Values]}
-            end,
-            {Object0, []},
-            Ops
-        ),
-        ok = redwall:set(Tx, DKey, Object),
-        case Update of
-            List1 when is_list(List1) -> lists:reverse(Results);
-            _ -> hd(Results)
-        end
+update_counter_with_default(Table = #etx{keypos = KeyPos}, Key, Update, Default) ->
+    Operations = counter_operations(Update, KeyPos),
+    RowKey = row_key(Table, Key),
+    in_transaction(Table, fun(Tx) ->
+        Object = counter_object(read_row(Tx, RowKey), KeyPos, Key, Default),
+        {Counted, Values} = count_operations(Operations, KeyPos, Object, []),
+        ok = redwall:set(Tx, RowKey, Counted),
+        counter_result(Update, Values)
     end).
 
-count({Pos, Incr}, Object, KeyPos) when is_integer(Pos), is_integer(Incr), Pos > 0, Pos =< tuple_size(Object), Pos =/= KeyPos ->
-    case element(Pos, Object) of
-        Old when is_integer(Old) -> {Pos, Old + Incr};
-        _ -> error(badarg)
-    end;
-count({Pos, Incr, Threshold, SetValue}, Object, KeyPos) when is_integer(Threshold), is_integer(SetValue) ->
-    {Pos, Value} = count({Pos, Incr}, Object, KeyPos),
-    case (Incr >= 0 andalso Value > Threshold) orelse (Incr < 0 andalso Value < Threshold) of
-        true -> {Pos, SetValue};
-        false -> {Pos, Value}
-    end;
-count(_Op, _Object, _KeyPos) ->
+%% A `case' and not function clauses: an update of another type raises
+%% `{case_clause, Update}'.
+counter_operations(Update, KeyPos) ->
+    case Update of
+        Increment when is_integer(Increment) ->
+            [{KeyPos + 1, Increment}];
+        Operation when is_tuple(Operation) ->
+            [Operation];
+        Operations when is_list(Operations) ->
+            Operations
+    end.
+
+counter_object([Object], _KeyPos, _Key, _Default) ->
+    Object;
+counter_object([], KeyPos, Key, {default, Default}) ->
+    setelement(KeyPos, Default, Key);
+counter_object([], _KeyPos, _Key, none) ->
     error(badarg).
+
+count_operations([], _KeyPos, Object, Values) ->
+    {Object, lists:reverse(Values)};
+count_operations([Operation | Rest], KeyPos, Object, Values) ->
+    {Pos, Value} = counted_value(Operation, Object, KeyPos),
+    count_operations(Rest, KeyPos, setelement(Pos, Object, Value), [Value | Values]).
+
+counted_value({Pos, Increment}, Object, KeyPos) when
+    is_integer(Pos),
+    is_integer(Increment),
+    Pos > 0,
+    Pos =< tuple_size(Object),
+    Pos =/= KeyPos
+->
+    case element(Pos, Object) of
+        Counter when is_integer(Counter) ->
+            {Pos, Counter + Increment};
+        _NoCounter ->
+            error(badarg)
+    end;
+counted_value({Pos, Increment, Threshold, SetValue}, Object, KeyPos) when
+    is_integer(Threshold), is_integer(SetValue)
+->
+    {Pos, Value} = counted_value({Pos, Increment}, Object, KeyPos),
+    case is_past_threshold(Value, Increment, Threshold) of
+        true ->
+            {Pos, SetValue};
+        false ->
+            {Pos, Value}
+    end;
+counted_value(_Operation, _Object, _KeyPos) ->
+    error(badarg).
+
+is_past_threshold(Value, Increment, Threshold) when Increment >= 0 ->
+    Value > Threshold;
+is_past_threshold(Value, _Increment, Threshold) ->
+    Value < Threshold.
+
+counter_result(Update, Values) when is_list(Update) ->
+    Values;
+counter_result(_Update, [Value]) ->
+    Value.
 
 %% @doc Sets elements of the object of the key. The result is `false' if
 %% the table does not have the key.
--spec update_element(table(), term(), {pos_integer(), term()} | [{pos_integer(), term()}]) -> boolean().
-update_element(T, Key, Update = {_Pos, _Value}) ->
-    update_element(T, Key, [Update]);
-update_element(T = #etx{keypos = KeyPos}, Key, Updates) when is_list(Updates) ->
-    DKey = key(T, Key),
-    run(T, fun(Tx) ->
-        case get(Tx, DKey) of
-            not_found ->
-                false;
-            Object0 ->
-                Object = lists:foldl(
-                    fun
-                        ({Pos, Value}, Acc) when is_integer(Pos), Pos > 0, Pos =< tuple_size(Acc), Pos =/= KeyPos -> setelement(Pos, Acc, Value);
-                        (_Other, _Acc) -> error(badarg)
-                    end,
-                    Object0,
-                    Updates
-                ),
-                ok = redwall:set(Tx, DKey, Object),
-                true
-        end
-    end).
+-spec update_element(table(), term(), {pos_integer(), term()} | [{pos_integer(), term()}]) ->
+    boolean().
+update_element(Table, Key, Update = {_Pos, _Value}) ->
+    update_element(Table, Key, [Update]);
+update_element(Table = #etx{keypos = KeyPos}, Key, Updates) when is_list(Updates) ->
+    RowKey = row_key(Table, Key),
+    in_transaction(Table, fun(Tx) -> update_row(Tx, RowKey, Updates, KeyPos) end).
 
-%% ---------------------------------------------------------------------------
-%% Internal
-%% ---------------------------------------------------------------------------
+update_row(Tx, RowKey, Updates, KeyPos) ->
+    case read_row(Tx, RowKey) of
+        [] ->
+            false;
+        [Object] ->
+            ok = redwall:set(Tx, RowKey, set_elements(Updates, KeyPos, Object)),
+            true
+    end.
 
-%% Runs `Fun' in the transaction of the handle, or in a new transaction.
-run(#etx{tx = none, cluster = Cluster}, Fun) -> redwall:transactional(etx_cluster:db(Cluster), Fun);
-run(#etx{tx = Tx}, Fun) -> Fun(Tx);
-run(_NoTable, _Fun) -> error(badarg).
-
-get(Tx, Key) ->
-    redwall:wait(redwall:get(Tx, Key)).
-
-objects(not_found) -> [];
-objects(Object) -> [Object].
-
-%% The key of an object in redwall.
-key(#etx{name = Name}, Key) ->
-    [etx, Name, Key].
-
-%% The key range of the objects of a table: the lists with the prefix
-%% `[etx, Name]'.
-bounds(#etx{name = Name}) ->
-    redwall_key:range([etx, Name]).
-
-key_of(#etx{keypos = KeyPos}, Object) when is_tuple(Object), tuple_size(Object) >= KeyPos ->
-    element(KeyPos, Object);
-key_of(_T, _Object) ->
+set_elements([], _KeyPos, Object) ->
+    Object;
+set_elements([{Pos, Value} | Rest], KeyPos, Object) when
+    is_integer(Pos), Pos > 0, Pos =< tuple_size(Object), Pos =/= KeyPos
+->
+    set_elements(Rest, KeyPos, setelement(Pos, Object, Value));
+set_elements([_NoUpdate | _Rest], _KeyPos, _Object) ->
     error(badarg).
 
-%% The cluster `default', or the only cluster of this node.
-default_cluster() ->
-    Names = etx_cluster:names(),
-    case {lists:member(default, Names), Names} of
-        {true, _} -> default;
-        {false, [Only]} -> Only;
-        _ -> error(badarg)
+%% Returns the results of a match spec as `{Key, Result}', in the order of
+%% the keys.
+-spec select_rows(table(), ets:match_spec(), pos_integer() | infinity, select_start()) ->
+    [{term(), term()}].
+select_rows(Table, Spec, Limit, Start) ->
+    case bound_keys(Table, Spec) of
+        {ok, Keys} ->
+            select_rows_of_keys(Table, Spec, Limit, Start, Keys);
+        scan ->
+            select_rows_by_scan(Table, Spec, Limit, Start)
     end.
+
+%% Returns the keys of the patterns, if the key of every pattern has no
+%% variable.
+bound_keys(#etx{keypos = KeyPos}, Spec = [_Clause | _Rest]) ->
+    bound_keys_of_clauses(Spec, KeyPos, []);
+bound_keys(_Table, _Spec) ->
+    scan.
+
+bound_keys_of_clauses([], _KeyPos, Keys) ->
+    {ok, Keys};
+bound_keys_of_clauses([{Head, _Guards, _Body} | Rest], KeyPos, Keys) when
+    is_tuple(Head), tuple_size(Head) >= KeyPos
+->
+    Key = element(KeyPos, Head),
+    case is_ground(Key) of
+        true ->
+            bound_keys_of_clauses(Rest, KeyPos, [Key | Keys]);
+        false ->
+            scan
+    end;
+bound_keys_of_clauses([_Clause | _Rest], _KeyPos, _Keys) ->
+    scan.
+
+is_ground('_') ->
+    false;
+is_ground(Atom) when is_atom(Atom) ->
+    not is_match_variable(Atom);
+is_ground(Tuple) when is_tuple(Tuple) ->
+    is_ground(tuple_to_list(Tuple));
+is_ground([Head | Tail]) ->
+    is_ground(Head) andalso is_ground(Tail);
+is_ground(Map) when is_map(Map) ->
+    is_ground(maps:to_list(Map));
+is_ground(_Other) ->
+    true.
+
+is_match_variable(Atom) ->
+    case atom_to_list(Atom) of
+        [$$ | Digits = [_Digit | _Rest]] ->
+            has_only_digits(Digits);
+        _ ->
+            false
+    end.
+
+has_only_digits([]) ->
+    true;
+has_only_digits([Char | Rest]) ->
+    Char >= $0 andalso Char =< $9 andalso has_only_digits(Rest).
+
+%% The match spec runs in this process, on the objects of the keys.
+select_rows_of_keys(Table, Spec, Limit, Start, Keys) ->
+    Compiled = ets:match_spec_compile(row_match_spec(Spec)),
+    WantedKeys = keys_after(lists:usort(Keys), Start),
+    Rows = in_transaction(Table, fun(Tx) -> read_rows(Tx, Table, WantedKeys, []) end),
+    limit_results(ets:match_spec_run(Rows, Compiled), Limit).
+
+keys_after(Keys, none) ->
+    Keys;
+keys_after(Keys, {after_key, LastKey}) ->
+    [Key || Key <- Keys, Key > LastKey].
+
+read_rows(_Tx, _Table, [], Rows) ->
+    lists:reverse(Rows);
+read_rows(Tx, Table, [Key | Rest], Rows) ->
+    RowKey = row_key(Table, Key),
+    case read_row(Tx, RowKey) of
+        [] ->
+            read_rows(Tx, Table, Rest, Rows);
+        [Object] ->
+            read_rows(Tx, Table, Rest, [{RowKey, Object} | Rows])
+    end.
+
+limit_results(Results, infinity) ->
+    Results;
+limit_results(Results, Limit) ->
+    lists:sublist(Results, Limit).
+
+select_rows_by_scan(Table, Spec, Limit, none) ->
+    {Begin, End} = row_key_range(Table),
+    RowSpec = row_match_spec(Spec),
+    Options = select_options(Limit),
+    in_transaction(Table, fun(Tx) -> redwall:select(Tx, Begin, End, RowSpec, Options) end);
+select_rows_by_scan(Table, Spec, Limit, {after_key, LastKey}) ->
+    {_Begin, End} = row_key_range(Table),
+    Begin = row_key(Table, LastKey),
+    RowSpec = rows_after_key(LastKey, row_match_spec(Spec)),
+    Options = select_options(Limit),
+    in_transaction(Table, fun(Tx) -> redwall:select(Tx, Begin, End, RowSpec, Options) end).
+
+select_options(infinity) ->
+    [];
+select_options(Limit) ->
+    [{limit, Limit}].
+
+rows_after_key(Key, RowSpec) ->
+    [{Head, [{'>', ?ROW_KEY, {const, Key}} | Guards], Body} || {Head, Guards, Body} <- RowSpec].
+
+%% The match spec of the caller is for objects. A row of redwall is
+%% `{[etx, Name, Key], Object}'. The result of the match spec for rows is
+%% `{Key, Result}'.
+row_match_spec(Spec) when is_list(Spec) ->
+    ok = check_clauses(Spec),
+    [row_clause(Clause) || Clause <- Spec];
+row_match_spec(_NoList) ->
+    error(badarg).
+
+check_clauses([]) ->
+    ok;
+check_clauses([{_Head, _Guards, [_Expression | _Expressions]} | Rest]) ->
+    check_clauses(Rest);
+check_clauses([_NoClause | _Rest]) ->
+    error(badarg).
+
+row_clause({Head, Guards, Body}) when is_list(Guards) ->
+    RowGuards = [object_of_row(Guard) || Guard <- Guards],
+    Expressions = [object_of_row(Expression) || Expression <- lists:droplast(Body)],
+    Result = {{?ROW_KEY, object_of_row(lists:last(Body))}},
+    {{'_', Head}, RowGuards, Expressions ++ [Result]};
+row_clause(_Clause) ->
+    error(badarg).
+
+%% Replaces `` '$_' '' with the second element of the row, which is the
+%% object. A constant is not changed.
+object_of_row('$_') ->
+    {element, 2, '$_'};
+object_of_row({const, Term}) ->
+    {const, Term};
+object_of_row(Tuple) when is_tuple(Tuple) ->
+    list_to_tuple([object_of_row(Element) || Element <- tuple_to_list(Tuple)]);
+object_of_row([Head | Tail]) ->
+    [object_of_row(Head) | object_of_row(Tail)];
+object_of_row(Map) when is_map(Map) ->
+    maps:map(fun(_Key, Value) -> object_of_row(Value) end, Map);
+object_of_row(Other) ->
+    Other.
+
+%% Runs `Fun' in the transaction of the handle, or in a new transaction.
+in_transaction(#etx{tx = none, cluster = Cluster}, Fun) ->
+    redwall:transactional(etx_cluster:db(Cluster), Fun);
+in_transaction(#etx{tx = Tx}, Fun) ->
+    Fun(Tx);
+in_transaction(_NoTable, _Fun) ->
+    error(badarg).
+
+table_key(Name) ->
+    [etx_table, Name].
+
+row_key(#etx{name = Name}, Key) ->
+    [etx, Name, Key].
+
+row_key_range(#etx{name = Name}) ->
+    redwall_key:range([etx, Name]).
+
+object_key(#etx{keypos = KeyPos}, Object) when is_tuple(Object), tuple_size(Object) >= KeyPos ->
+    element(KeyPos, Object);
+object_key(_Table, _Object) ->
+    error(badarg).
+
+rows_of_objects(Table, Objects) ->
+    [{row_key(Table, object_key(Table, Object)), Object} || Object <- Objects].
+
+set_rows(Tx, Rows) ->
+    lists:foreach(fun({RowKey, Object}) -> ok = redwall:set(Tx, RowKey, Object) end, Rows),
+    true.
+
+read_row(Tx, RowKey) ->
+    case redwall:wait(redwall:get(Tx, RowKey)) of
+        not_found ->
+            [];
+        Object ->
+            [Object]
+    end.
+
+clear_objects(Tx, Table) ->
+    {Begin, End} = row_key_range(Table),
+    ok = redwall:clear_range(Tx, Begin, End),
+    true.
